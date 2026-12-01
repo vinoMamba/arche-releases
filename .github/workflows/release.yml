@@ -1,0 +1,122 @@
+# 本仓库只放发布产物：由私有源码仓库 vinoMamba/arche 的 scripts/release.sh 触发
+# （也可在 Actions 页手动填版本号触发），按版本 tag 检出源码，在公共仓库的免费
+# macOS runner 上构建 macOS 与 Windows 的安装包并发布 GitHub Release（Windows 可执行文件
+# 在 macOS 上交叉编译，安装程序用 NSIS 打包）——公共仓库的标准 runner 不计费，
+# macOS 也一样，费用说明见私有仓库的 docs/architecture/release.md。
+# 工作流日志是公开的：这里只输出构建状态与文件名，不打印源码内容和密钥。
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to release, taken from arche-desktop/mygo.json (no "v" prefix)
+        required: true
+      notes:
+        description: Changelog lines shown above the installation notes
+        required: false
+
+permissions:
+  contents: write
+
+concurrency:
+  # 发布严格按顺序来，不让两次发布并行改同一个 Release。
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build and publish
+    runs-on: macos-latest
+    timeout-minutes: 20
+    env:
+      VERSION: ${{ inputs.version }}
+      NOTES: ${{ inputs.notes }}
+    steps:
+      - name: Check out source at the version tag
+        uses: actions/checkout@v7
+        with:
+          repository: vinoMamba/arche
+          ref: refs/tags/v${{ inputs.version }}
+          # 只读的 fine-grained PAT，只授权私有源码仓库的 Contents: Read，
+          # 创建方法见私有仓库 docs/architecture/release.md 的「密钥」。
+          token: ${{ secrets.SOURCE_TOKEN }}
+
+      - name: Verify the tag matches the requested version
+        run: |
+          # tag 指向的内容必须就是被打包的内容：检出源码的版本号必须与触发参数一致。
+          if ! grep -q "\"version\": \"$VERSION\"" arche-desktop/mygo.json; then
+            echo "::error title=Version mismatch::v$VERSION does not carry version $VERSION in arche-desktop/mygo.json"
+            exit 1
+          fi
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: arche-desktop/go.mod
+          cache-dependency-path: arche-desktop/go.sum
+
+      - name: Install NSIS for the Windows installer
+        # Windows 安装程序（*-setup-*.exe）用 NSIS 打包；macOS 上没有它时
+        # mygo build 会静默跳过安装程序，所以这一步失败要直接停下来。
+        run: brew install makensis
+
+      - name: Check
+        run: make -C arche-desktop check
+
+      - name: Build and upload as draft
+        working-directory: arche-desktop
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
+        run: |
+          # RELEASE_UPLOAD=1 让 build-release 追加 -upload：把安装包、签名的更新
+          # 归档与 update-<平台>.json 清单作为草稿上传到 updates.github
+          # （vinoMamba/arche-releases）的 v$VERSION Release，相对上一版的 delta
+          # 也在这一步生成。正式发布留到最后一步：上次中断留下的草稿会在
+          # 重跑时被覆盖后发布，与 release.sh 的重跑语义一致。
+          make build-release RELEASE_OUT="$RUNNER_TEMP/dist" RELEASE_UPLOAD=1
+
+      - name: Attach checksums and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # 另存一份不带版本号的副本给官网下载按钮用，
+          # releases/latest/download/arche-macos.dmg 与 …/arche-windows.exe
+          # 始终指向最新正式版。
+          assets="$RUNNER_TEMP/assets"
+          mkdir "$assets"
+          for platform in $(make -C arche-desktop -s release-platform | tr ',' ' '); do
+            # 与 mygo build 的安装包命名一致；往发布里加平台时在这里补上它的包类型。
+            find "$RUNNER_TEMP/dist/$(printf '%s' "$platform" | tr '/' '-')" -maxdepth 1 -type f \
+              \( -name '*.dmg' -o -name '*-setup-*.exe' \) \
+              -exec cp '{}' "$assets/" \;
+          done
+          cp "$assets/arche-$VERSION.dmg" "$assets/arche-macos.dmg"
+          cp "$assets/arche-setup-$VERSION-amd64.exe" "$assets/arche-windows.exe"
+          # MyGo 写的 SHA256SUMS 覆盖它上传的安装包、更新归档与增量；把两个副本补进去，
+          # 一个文件就能校验 Release 里的全部下载。两处都是 sha256sum 的行格式。
+          {
+            cat "$RUNNER_TEMP/dist/SHA256SUMS"
+            (cd "$assets" && shasum -a 256 arche-macos.dmg arche-windows.exe)
+          } | sort > "$assets/SHA256SUMS.new"
+          mv "$assets/SHA256SUMS.new" "$assets/SHA256SUMS"
+
+          # 工作区检出的是私有源码仓库，gh 不带 --repo 会拿它当目标；
+          # Release 在本仓库，两条 gh 命令都必须显式指回来。
+          gh release upload "v$VERSION" "$assets"/* --clobber --repo "$GITHUB_REPOSITORY"
+
+          # 发行说明：release.sh 传来的变更列表，加上每一版都附带的安装说明
+          # （未签名应用的首次打开方式）。
+          : > "$RUNNER_TEMP/NOTES.md"
+          if [ -n "$NOTES" ]; then
+            printf '%s\n\n' "$NOTES" >> "$RUNNER_TEMP/NOTES.md"
+          fi
+          cat docs/installation.md >> "$RUNNER_TEMP/NOTES.md"
+          # 版本号带预发布后缀（0.2.0-beta.1）时发布为 pre-release，不占用 latest。
+          case "$VERSION" in
+            *-*) flags=--prerelease ;;
+            *) flags= ;;
+          esac
+          gh release edit "v$VERSION" --title "Arche v$VERSION" \
+            --notes-file "$RUNNER_TEMP/NOTES.md" $flags --draft=false \
+            --repo "$GITHUB_REPOSITORY"
