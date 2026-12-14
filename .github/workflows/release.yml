@@ -28,7 +28,7 @@ jobs:
   release:
     name: Build and publish
     runs-on: macos-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       VERSION: ${{ inputs.version }}
       NOTES: ${{ inputs.notes }}
@@ -38,7 +38,7 @@ jobs:
         with:
           repository: vinoMamba/arche
           ref: refs/tags/v${{ inputs.version }}
-          # 只读的 fine-grained PAT，只授权私有源码仓库的 Contents: Read，
+          # 只读的 classic PAT（repo scope），能读私有的源码仓库；
           # 创建方法见私有仓库 docs/architecture/release.md 的「密钥」。
           token: ${{ secrets.SOURCE_TOKEN }}
 
@@ -53,7 +53,10 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: arche-desktop/go.mod
-          cache-dependency-path: arche-desktop/go.sum
+          # 源码里 daemon 与桌面端两个 module 各有一份依赖清单，都要进缓存键。
+          cache-dependency-path: |
+            arche-daemon/go.sum
+            arche-desktop/go.sum
 
       - name: Install NSIS for the Windows installer
         # Windows 安装程序（*-setup-*.exe）用 NSIS 打包；macOS 上没有它时
@@ -61,10 +64,9 @@ jobs:
         run: brew install makensis
 
       - name: Check
-        run: make -C arche-desktop check
+        run: make check
 
       - name: Build and upload as draft
-        working-directory: arche-desktop
         env:
           GH_TOKEN: ${{ github.token }}
           MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
@@ -85,7 +87,7 @@ jobs:
           # 始终指向最新正式版。
           assets="$RUNNER_TEMP/assets"
           mkdir "$assets"
-          for platform in $(make -C arche-desktop -s release-platform | tr ',' ' '); do
+          for platform in $(make -s release-platform | tr ',' ' '); do
             # 与 mygo build 的安装包命名一致；往发布里加平台时在这里补上它的包类型。
             find "$RUNNER_TEMP/dist/$(printf '%s' "$platform" | tr '/' '-')" -maxdepth 1 -type f \
               \( -name '*.dmg' -o -name '*-setup-*.exe' \) \
